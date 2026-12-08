@@ -57,7 +57,7 @@ public:
 
 
     UFUNCTION(BlueprintCallable, Category = "Enemy|Health")
-    void TakeEnemyDamage(float DamageAmount);
+    virtual void TakeEnemyDamage(float DamageAmount);
 
     UFUNCTION(BlueprintCallable, Category = "Enemy|Movement")
     void SetRunning(bool bNewRunning);
