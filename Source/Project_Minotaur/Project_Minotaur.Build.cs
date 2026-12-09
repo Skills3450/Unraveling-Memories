@@ -15,6 +15,7 @@ public class Project_Minotaur : ModuleRules
             "EnhancedInput",
             "AIModule",
             "GameplayTasks",
+			"Niagara",
             "NavigationSystem" });
 
 		PrivateDependencyModuleNames.AddRange(new string[] {  });
