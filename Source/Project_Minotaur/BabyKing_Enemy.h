@@ -14,7 +14,9 @@ enum class EBabyKingAttack : uint8
     Swipe,
     GlobThrow,
     Spin,
-    Charge
+    Charge,
+    ForwardSlam, // forward rectangular lane, separate from jumping Slam
+    Shed         // eject several ground-crawling blobs
 };
 
 UCLASS()
@@ -129,7 +131,43 @@ public:
     float ShockwaveThickness = 100.0f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Swipe", meta=(ClampMin="100.0"))
-    float ExtendedSwipeRange = 400.0f;
+    float ExtendedSwipeRange = 600.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Swipe")
+    float SwipeHalfWidth = 260.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Forward Slam")
+    float ForwardSlamLength = 900.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Forward Slam")
+    float ForwardSlamHalfWidth = 175.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Forward Slam")
+    float ForwardSlamDamage = 28.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Jump Slam")
+    float JumpSlamMaxDistance = 900.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Jump Slam")
+    float JumpSlamRadius = 280.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Jump Slam")
+    float JumpSlamUpVelocity = 650.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Jump Slam")
+    float JumpSlamFlightTime = 1.15f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Jump Slam")
+    float JumpSlamWindup = 0.5f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Shed")
+    int32 ShedGlobCount = 5;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Shed")
+    float ShedCooldown = 11.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Shed")
+    float ShedRadius = 220.0f;
 
     // Phase 1 stays simple. Phases 2-3 can chain committed attacks.
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Baby King|Combos")
@@ -178,6 +216,12 @@ public:
 
     UFUNCTION(BlueprintImplementableEvent, Category="Baby King|Events")
     void OnSlamImpact();
+
+    UFUNCTION(BlueprintImplementableEvent, Category="Baby King|Events")
+    void OnShed();
+
+    UFUNCTION(BlueprintImplementableEvent, Category="Baby King|Events")
+    void OnForwardSlam();
 
     UFUNCTION(BlueprintImplementableEvent, Category="Baby King|Events")
     void OnBossDied();
@@ -244,6 +288,10 @@ private:
     EBabyKingAttack QueuedComboAttack = EBabyKingAttack::Slam;
     float ComboWaitRemaining = 0.0f;
     float ShockwaveRadiusNow = 0.0f;
+    float ShedCooldownRemaining = 0.0f;
+    bool bJumpLaunched = false;
+    FVector JumpLandingPoint = FVector::ZeroVector;
+    FVector ForwardSlamDirection = FVector::ForwardVector;
     bool bShockwaveDamagedTarget = false;
     EBabyKingAttack PreviousAttack = EBabyKingAttack::Charge;
     int32 ConsecutiveAttackCount = 0;
@@ -262,6 +310,10 @@ private:
     void ReleaseGlob(const FVector& Direction);
     void DamageNearby(float Radius, float Damage, bool bFrontOnly = false);
     void SlamImpact();
+    void ForwardSlamImpact();
+    void JumpSlamImpact();
+    void ShedGlobs();
+    FVector FindFloorPoint(const FVector& HorizontalPoint) const;
     EBabyKingAttack PickTacticalAttack(const ACharacter* Target) const;
     void UpdateShockwave(float DeltaTime);
     void AnimateLimbs(float DeltaTime);

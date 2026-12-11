@@ -1,12 +1,16 @@
 #include "EnemyAIController.h"
 #include "Base_Enemy.h"
+#include "Big_Enemy.h"
+#include "DrawDebugHelpers.h"
 #include "GameFramework/Character.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Components/CapsuleComponent.h"
+#include "CollisionQueryParams.h"
 #include "Engine/World.h"
 #include "NavigationSystem.h"
 #include "NavigationPath.h"
+#include "NavigationData.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "EngineUtils.h"
 
@@ -26,6 +30,15 @@ void AEnemyAIController::OnPossess(APawn* InPawn)
         return;
     }
 
+    bHomeMovementPaused = false;
+    ClearMovementRecovery();
+    FailedRoutes.Reset();
+    PatrolPath.Reset();
+    RecentPatrolDestinations.Reset();
+    PatrolWaypointIndex = 0;
+    PatrolPauseRemaining = 0.0f;
+    PatrolStuckTime = 0.0f;
+    PatrolDestination = FVector::ZeroVector;
     HomeLocation = InPawn->GetActorLocation();
     HomeRotation = InPawn->GetActorRotation();
     SetControlRotation(FRotator(0.0f, HomeRotation.Yaw, 0.0f));
@@ -41,7 +54,8 @@ void AEnemyAIController::OnPossess(APawn* InPawn)
 
     if (ABase_Enemy* Enemy = Cast<ABase_Enemy>(InPawn))
     {
-        bHasWokenUp = !Enemy->UsesWakeUp();
+        bHasWokenUp = !Enemy->UsesWakeUp() ||
+            (ShouldBigEnemyPatrol() && bBigEnemyPatrolFromSpawn);
         Enemy->SetHasWokenUp(bHasWokenUp);
 
         Enemy->bUseControllerRotationYaw = false;
@@ -65,6 +79,14 @@ void AEnemyAIController::OnPossess(APawn* InPawn)
         Enemy->SetRunning(false);
         Enemy->SetAtHome(true);
     }
+}
+
+void AEnemyAIController::OnUnPossess()
+{
+    RestoreHomeMovement();
+    ClearMovementRecovery();
+    FailedRoutes.Reset();
+    Super::OnUnPossess();
 }
 
 void AEnemyAIController::Tick(float DeltaTime)
@@ -126,6 +148,7 @@ void AEnemyAIController::Tick(float DeltaTime)
 
     if (!Enemy->CanMove())
     {
+        ResetMovementProgress();
         if (Enemy->IsInAttackState())
         {
             bWasInAttackState = true;
@@ -161,6 +184,20 @@ void AEnemyAIController::Tick(float DeltaTime)
         AttackTrackingTime - DeltaTime
     );
 
+    // Turning away from an obstacle must not count as an intentional loss of sight.
+    // Keep the current AI state until the escape finishes, but remember visible targets.
+    if (bMovementRecoveryActive && UsesBigEnemyRecovery())
+    {
+        const float Now = GetWorld()->GetTimeSeconds();
+        FailedRoutes.RemoveAll([Now](const FBlockedRoute& Route) { return Route.ExpiresAt <= Now; });
+        if (CanSeePlayer())
+        {
+            LastKnownLocation = PlayerTarget->GetActorLocation();
+            bHasLastKnownLocation = true;
+        }
+        if (UpdateMovementRecovery(DeltaTime)) return;
+    }
+
     if (IsValid(PlayerTarget))
     {
         if (AttackTrackingTime > 0.0f &&
@@ -169,7 +206,7 @@ void AEnemyAIController::Tick(float DeltaTime)
             LastKnownLocation = PlayerTarget->GetActorLocation();
             bHasLastKnownLocation = true;
         }
-        else if (CurrentState != EEnemyAIState::Searching)
+        else if (CurrentState != EEnemyAIState::Searching || ShouldBigEnemyPatrol())
         {
             if (CurrentState != EEnemyAIState::Chasing || SharedSightingTimeRemaining <= 0.0f || CanSeePlayer())
             {
@@ -188,6 +225,12 @@ void AEnemyAIController::Tick(float DeltaTime)
         return;
     }
 
+    if (UsesBigEnemyRecovery())
+    {
+        const float Now = GetWorld()->GetTimeSeconds();
+        FailedRoutes.RemoveAll([Now](const FBlockedRoute& Route) { return Route.ExpiresAt <= Now; });
+    }
+    else if (bMovementRecoveryActive) ClearMovementRecovery();
     UpdateBehavior(DeltaTime);
 }
 
@@ -313,6 +356,16 @@ void AEnemyAIController::UpdateBehavior(float DeltaTime)
     case EEnemyAIState::Idle:
     {
         Enemy->SetRunning(false);
+        if (ShouldBigEnemyPatrol())
+        {
+            StartPatrolling();
+        }
+        break;
+    }
+
+    case EEnemyAIState::Patrolling:
+    {
+        UpdatePatrol(DeltaTime);
         break;
     }
 
@@ -330,9 +383,10 @@ void AEnemyAIController::UpdateBehavior(float DeltaTime)
 
         const float StopDistance = FMath::Max(0.0f, ChaseStopDistance);
 
+        FVector FacingTarget = PlayerTarget->GetActorLocation();
         if (Distance > StopDistance)
         {
-            const FVector FacingTarget = (Distance <= AttackRange + 50.0f || !bUseNavMeshChasing)
+            FacingTarget = (Distance <= AttackRange + 50.0f || !bUseNavMeshChasing)
                 ? PlayerTarget->GetActorLocation()
                 : GetNavSteeringPoint(PlayerTarget->GetActorLocation(), DeltaTime);
             RotateTowards(FacingTarget, DeltaTime);
@@ -348,7 +402,25 @@ void AEnemyAIController::UpdateBehavior(float DeltaTime)
             }
         }
 
-        Enemy->SetRunning(Distance > StopDistance);
+        const bool bShouldWalk = Distance > StopDistance;
+        if (UsesBigEnemyRecovery())
+        {
+            if (bShouldWalk)
+            {
+                const FVector Direction = (FacingTarget - Enemy->GetActorLocation()).GetSafeNormal2D();
+                const float YawError = Direction.IsNearlyZero() ? 0.0f : FMath::Abs(FMath::FindDeltaAngleDegrees(
+                    Enemy->GetActorRotation().Yaw, Direction.Rotation().Yaw));
+                Enemy->SetRunning(YawError <= FMath::Clamp(PatrolWalkFacingAngle, 1.0f, 90.0f));
+                if (MonitorMovement(DeltaTime, FacingTarget, BigEnemyStuckTimeout))
+                    BeginMovementRecovery(FacingTarget);
+            }
+            else
+            {
+                Enemy->SetRunning(false);
+                ResetMovementProgress();
+            }
+        }
+        else Enemy->SetRunning(bShouldWalk);
 
         break;
     }
@@ -361,14 +433,24 @@ void AEnemyAIController::UpdateBehavior(float DeltaTime)
             Enemy->GetActorLocation(), LastKnownLocation);
 
         if (DistanceToTarget <= InvestigationArrivalRadius ||
-            DistanceToLastSighting <= InvestigationVicinityRadius)
+            DistanceToLastSighting <= InvestigationVicinityRadius ||
+            (ShouldBigEnemyPatrol() && StateTimer >= BigEnemyInvestigationTimeout))
         {
             StartSearching();
             break;
         }
 
-        Enemy->SetRunning(true);
-        RotateTowards(GetNavSteeringPoint(InvestigationTarget, DeltaTime), DeltaTime);
+        const FVector Waypoint = GetNavSteeringPoint(InvestigationTarget, DeltaTime);
+        RotateTowards(Waypoint, DeltaTime);
+        if (UsesBigEnemyRecovery())
+        {
+            const FVector Direction = (Waypoint - Enemy->GetActorLocation()).GetSafeNormal2D();
+            const float YawError = Direction.IsNearlyZero() ? 0.0f : FMath::Abs(FMath::FindDeltaAngleDegrees(
+                Enemy->GetActorRotation().Yaw, Direction.Rotation().Yaw));
+            Enemy->SetRunning(YawError <= FMath::Clamp(PatrolWalkFacingAngle, 1.0f, 90.0f));
+            if (MonitorMovement(DeltaTime, Waypoint, BigEnemyStuckTimeout)) BeginMovementRecovery(Waypoint);
+        }
+        else Enemy->SetRunning(true);
         break;
     }
 
@@ -399,10 +481,31 @@ void AEnemyAIController::UpdateBehavior(float DeltaTime)
 
     case EEnemyAIState::ReturningHome:
     {
+        if (ShouldBigEnemyPatrol())
+        {
+            StartPatrolling();
+            break;
+        }
         const float Distance = FVector::Dist2D(
             Enemy->GetActorLocation(), HomeLocation);
+        const bool bBigEnemy = Enemy->IsA<ABig_Enemy>();
+        const float ArrivalRadius = bBigEnemy
+            ? FMath::Max(HomeAcceptanceRadius, BigEnemyHomeAcceptanceRadius)
+            : HomeAcceptanceRadius;
 
-        if (Distance <= HomeAcceptanceRadius)
+        if (bDrawReturnHomeDebug && GetWorld())
+        {
+            DrawDebugCylinder(GetWorld(), HomeLocation - FVector(0, 0, 40),
+                HomeLocation + FVector(0, 0, 40), ArrivalRadius, 32,
+                FColor::Green, false, 0.0f, 0, 2.0f);
+            DrawDebugLine(GetWorld(), Enemy->GetActorLocation(), HomeLocation,
+                FColor::Cyan, false, 0.0f, 0, 2.0f);
+            DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0, 0, 100),
+                FString::Printf(TEXT("Returning home: %.0f / %.0f UU"), Distance, ArrivalRadius),
+                nullptr, FColor::White, 0.0f, false);
+        }
+
+        if (Distance <= ArrivalRadius)
         {
             FinishReturningHome();
             break;
@@ -420,6 +523,14 @@ void AEnemyAIController::SetAIState(EEnemyAIState NewState)
     if (CurrentState == NewState)
     {
         return;
+    }
+
+    ClearMovementRecovery();
+
+    // Restore the exact pre-idle movement mode before the next chase/search.
+    if (NewState != EEnemyAIState::Idle)
+    {
+        RestoreHomeMovement();
     }
 
     if (ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn()))
@@ -443,6 +554,13 @@ void AEnemyAIController::SetAIState(EEnemyAIState NewState)
         }
     }
 
+    if (CurrentState == EEnemyAIState::Patrolling)
+    {
+        PatrolPath.Reset();
+        PatrolWaypointIndex = 0;
+        PatrolPauseRemaining = 0.0f;
+        PatrolStuckTime = 0.0f;
+    }
     CurrentState = NewState;
     StateTimer = 0.0f;
     NavigationRefreshRemaining = 0.0f;
@@ -485,7 +603,7 @@ void AEnemyAIController::ReceivePlayerSighting(
     bHasLastKnownLocation = true;
     SharedSightingTimeRemaining = 1.0f;
 
-    if (Enemy->CanMove() && CurrentState != EEnemyAIState::Chasing &&
+    if (Enemy->CanMove() && !bMovementRecoveryActive && CurrentState != EEnemyAIState::Chasing &&
         CurrentState != EEnemyAIState::Searching)
     {
         StartChasing();
@@ -564,7 +682,7 @@ void AEnemyAIController::StartChasing()
         return;
     }
 
-    const bool bWasAtHome = Enemy->IsAtHome();
+    const bool bWasAtHome = Enemy->IsAtHome() || IsPatrolling();
 
     StopMovement();
     SetAIState(EEnemyAIState::Chasing);
@@ -702,6 +820,11 @@ void AEnemyAIController::StartSearching()
 
 void AEnemyAIController::StartReturningHome()
 {
+    if (ShouldBigEnemyPatrol())
+    {
+        StartPatrolling();
+        return;
+    }
     StopMovement();
 
     AttackTrackingTime = 0.0f;
@@ -733,9 +856,52 @@ void AEnemyAIController::FinishReturningHome()
         Enemy->SetAtHome(true);
 
         Enemy->SetActorRotation(FRotator(0.0f, HomeRotation.Yaw, 0.0f));
+        if (Enemy->IsA<ABig_Enemy>())
+        {
+            SetControlRotation(FRotator(0.0f, HomeRotation.Yaw, 0.0f));
+            if (UCharacterMovementComponent* Movement = Enemy->GetCharacterMovement())
+            {
+                Movement->StopMovementImmediately();
+                // StopMovement alone does not prevent fresh animation root motion.
+                // Only pause a grounded Big Enemy, and only after returning home.
+                if (bStopBigEnemyRootMotionAtHome && !bHomeMovementPaused && Movement->IsMovingOnGround())
+                {
+                    PreviousHomeMovementMode = Movement->MovementMode;
+                    PreviousHomeCustomMovementMode = Movement->CustomMovementMode;
+                    Movement->DisableMovement();
+                    bHomeMovementPaused = true;
+                }
+            }
+        }
+
+        if (bDrawReturnHomeDebug && GetWorld())
+        {
+            DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0, 0, 100),
+                TEXT("Home reached - Idle"), nullptr, FColor::Green, 2.0f, false);
+        }
     }
 
     SetAIState(EEnemyAIState::Idle);
+}
+
+void AEnemyAIController::RestoreHomeMovement()
+{
+    if (!bHomeMovementPaused)
+    {
+        return;
+    }
+
+    if (ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn()))
+    {
+        if (!Enemy->IsDead())
+        {
+            if (UCharacterMovementComponent* Movement = Enemy->GetCharacterMovement())
+            {
+                Movement->SetMovementMode(PreviousHomeMovementMode, PreviousHomeCustomMovementMode);
+            }
+        }
+    }
+    bHomeMovementPaused = false;
 }
 
 FVector AEnemyAIController::GetNavSteeringPoint(
@@ -778,4 +944,466 @@ FVector AEnemyAIController::GetNavSteeringPoint(
     }
 
     return CachedNavigationPoint;
+}
+
+
+bool AEnemyAIController::ShouldBigEnemyPatrol() const
+{
+    return bBigEnemyPatrolEnabled && IsValid(GetPawn()) && GetPawn()->IsA<ABig_Enemy>();
+}
+
+void AEnemyAIController::StartPatrolling()
+{
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || Enemy->IsDead() || !Enemy->CanMove() || !ShouldBigEnemyPatrol()) return;
+
+    StopMovement();
+    AttackTrackingTime = 0.0f;
+    bHasLastKnownLocation = false;
+    SetAIState(EEnemyAIState::Patrolling); // Restores movement if previously searching/at home.
+    Enemy->SetAtHome(false);
+    Enemy->SetRunning(false);
+    PatrolPath.Reset();
+    PatrolWaypointIndex = 0;
+    PatrolPauseRemaining = 0.0f;
+    PatrolStuckTime = 0.0f;
+    PatrolDestination = Enemy->GetNavAgentLocation();
+}
+
+void AEnemyAIController::RememberPatrolDestination(const FVector& Destination)
+{
+    RecentPatrolDestinations.Add(Destination);
+    if (RecentPatrolDestinations.Num() > 6)
+    {
+        RecentPatrolDestinations.RemoveAt(0);
+    }
+}
+
+bool AEnemyAIController::ChoosePatrolRoute()
+{
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || !GetWorld()) return false;
+    UNavigationSystemV1* NavSystem = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+    if (!NavSystem) return false;
+
+    ANavigationData* NavData = NavSystem->GetNavDataForProps(Enemy->GetNavAgentPropertiesRef());
+    if (!NavData) return false;
+
+    const FVector Feet = Enemy->GetNavAgentLocation();
+    FNavLocation ProjectedStart;
+    if (!NavSystem->ProjectPointToNavigation(Feet, ProjectedStart, FVector(100, 100, 200), NavData))
+    {
+        return false;
+    }
+    const float Radius = FMath::Max(100.0f, PatrolSearchRadius);
+    const float Arrival = FMath::Max(25.0f, PatrolArrivalRadius);
+    const float Preferred = FMath::Max(Arrival * 2.0f, PatrolPreferredMinDistance);
+    float BestScore = -BIG_NUMBER;
+    TArray<FVector> BestPath;
+    for (int32 Attempt = 0; Attempt < 10; ++Attempt)
+    {
+        FNavLocation Candidate;
+        if (!NavSystem->GetRandomReachablePointInRadius(ProjectedStart.Location, Radius, Candidate, NavData))
+            continue;
+        const float Distance = static_cast<float>(FVector::Dist(Feet, Candidate.Location));
+        if (Distance <= Arrival * 1.5f) continue;
+
+        UNavigationPath* Path = UNavigationSystemV1::FindPathToLocationSynchronously(
+            this, ProjectedStart.Location, Candidate.Location, NavData);
+        if (!Path || !Path->IsValid() || Path->IsPartial() || Path->PathPoints.Num() < 2)
+            continue;
+        // Prefer new areas, but accept a shorter route when confined to a small room.
+        float NearestRecent = Radius;
+        for (const FVector& Recent : RecentPatrolDestinations)
+        {
+            NearestRecent = FMath::Min(NearestRecent, static_cast<float>(FVector::Dist(Recent, Candidate.Location)));
+        }
+        const FVector FirstDirection = (Path->PathPoints[1] - Feet).GetSafeNormal2D();
+        const float ClearancePenalty = UsesBigEnemyRecovery() && !HasRecoveryClearance(FirstDirection) ? 5.0f : 0.0f;
+        const float Score = FMath::Min(Distance / Preferred, 1.0f) * 2.0f +
+            FMath::Min(NearestRecent / Preferred, 1.0f) * 3.0f + FMath::FRandRange(0.0f, 0.5f)
+            - FailedDirectionPenalty(Feet, Path->PathPoints[1]) - ClearancePenalty;
+        if (Score > BestScore)
+        {
+            BestScore = Score;
+            BestPath = Path->PathPoints;
+        }
+    }
+    if (BestPath.Num() < 2) return false;
+    PatrolPath = MoveTemp(BestPath);
+    PatrolWaypointIndex = 1;
+    PatrolDestination = PatrolPath.Last();
+    PatrolProgressLocation = Feet;
+    PatrolStuckTime = 0.0f;
+    ResetMovementProgress();
+    return true;
+}
+
+void AEnemyAIController::FinishPatrolLeg()
+{
+    ResetMovementProgress();
+    if (PatrolPath.Num() > 0) RememberPatrolDestination(PatrolDestination);
+    PatrolPath.Reset();
+    PatrolWaypointIndex = 0;
+    PatrolStuckTime = 0.0f;
+    PatrolPauseRemaining = FMath::Max(0.0f, PatrolPauseDuration);
+    if (ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn()))
+    {
+        Enemy->SetRunning(false);
+        if (UCharacterMovementComponent* Movement = Enemy->GetCharacterMovement())
+            Movement->StopMovementImmediately();
+    }
+}
+
+void AEnemyAIController::UpdatePatrol(float DeltaTime)
+{
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || Enemy->IsDead() || !Enemy->CanMove()) return;
+    if (!ShouldBigEnemyPatrol())
+    {
+        StartReturningHome();
+        return;
+    }
+    if (PatrolPauseRemaining > 0.0f)
+    {
+        PatrolPauseRemaining = FMath::Max(0.0f, PatrolPauseRemaining - DeltaTime);
+        Enemy->SetRunning(false);
+        return;
+    }
+    if (!PatrolPath.IsValidIndex(PatrolWaypointIndex))
+    {
+        if (!ChoosePatrolRoute())
+        {
+            // No reachable path: wait and retry, never walk blindly through walls.
+            Enemy->SetRunning(false);
+            PatrolPauseRemaining = 1.0f;
+            if (bDrawPatrolDebug && GetWorld())
+                DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0,0,100),
+                    TEXT("Patrol: no reachable route"), nullptr, FColor::Red, 1.0f, false);
+            return;
+        }
+    }
+    const FVector Feet = Enemy->GetNavAgentLocation();
+    while (PatrolPath.IsValidIndex(PatrolWaypointIndex))
+    {
+        const FVector& Point = PatrolPath[PatrolWaypointIndex];
+        const bool bLast = PatrolWaypointIndex == PatrolPath.Num() - 1;
+        const float Acceptance = bLast ? PatrolArrivalRadius : PatrolWaypointRadius;
+        if (FVector::Dist2D(Feet, Point) > FMath::Max(10.0f, Acceptance) ||
+            FMath::Abs(Feet.Z - Point.Z) > FMath::Max(25.0f, PatrolVerticalTolerance))
+            break;
+        ++PatrolWaypointIndex;
+        ResetMovementProgress();
+    }
+    if (!PatrolPath.IsValidIndex(PatrolWaypointIndex))
+    {
+        FinishPatrolLeg();
+        return;
+    }
+
+    const FVector Waypoint = PatrolPath[PatrolWaypointIndex];
+    RotateTowards(Waypoint, DeltaTime);
+    const FVector Direction = (Waypoint - Feet).GetSafeNormal2D();
+    const float YawError = Direction.IsNearlyZero() ? 0.0f : FMath::Abs(FMath::FindDeltaAngleDegrees(
+        Enemy->GetActorRotation().Yaw, Direction.Rotation().Yaw));
+    // Turn in place before moving around tight corners; the run flag drives the WALK animation.
+    const bool bFacingWaypoint = YawError <= FMath::Clamp(PatrolWalkFacingAngle, 1.0f, 90.0f);
+    Enemy->SetRunning(bFacingWaypoint);
+
+    if (UsesBigEnemyRecovery())
+    {
+        if (MonitorMovement(DeltaTime, Waypoint, PatrolStuckTimeout))
+        {
+            BeginMovementRecovery(Waypoint);
+            return;
+        }
+    }
+    // Retain the original patrol fallback if enhanced recovery is disabled.
+    else if (FVector::DistSquared(Feet, PatrolProgressLocation) >= FMath::Square(20.0f))
+    {
+        PatrolProgressLocation = Feet;
+        PatrolStuckTime = 0.0f;
+    }
+    else
+    {
+        PatrolStuckTime += DeltaTime;
+    }
+    if (!UsesBigEnemyRecovery() && PatrolStuckTime >= FMath::Max(0.5f, PatrolStuckTimeout))
+    {
+        if (bDrawPatrolDebug && GetWorld())
+            DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0,0,100),
+                TEXT("Patrol blocked - choosing a new route"), nullptr, FColor::Red, 1.0f, false);
+        FinishPatrolLeg();
+        return;
+    }
+
+    if (bDrawPatrolDebug && GetWorld())
+    {
+        const FVector Lift(0,0,25);
+        DrawDebugLine(GetWorld(), Feet + Lift, Waypoint + Lift, FColor::Cyan, false, 0.0f, 0, 4.0f);
+        for (int32 Index = PatrolWaypointIndex; Index + 1 < PatrolPath.Num(); ++Index)
+        {
+            DrawDebugLine(GetWorld(), PatrolPath[Index] + Lift, PatrolPath[Index+1] + Lift,
+                FColor::Green, false, 0.0f, 0, 3.0f);
+        }
+        DrawDebugSphere(GetWorld(), PatrolDestination + Lift, PatrolArrivalRadius, 16, FColor::Yellow, false, 0.0f, 0, 2.0f);
+        DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0,0,100),
+            FString::Printf(TEXT("Patrol waypoint %d/%d"), PatrolWaypointIndex, PatrolPath.Num()-1),
+            nullptr, FColor::Cyan, 0.0f, false);
+    }
+}
+
+
+// Big Enemy only: recover using the existing root-motion walk and physical collision.
+bool AEnemyAIController::UsesBigEnemyRecovery() const
+{
+    return bBigEnemyStuckRecovery && IsValid(GetPawn()) && GetPawn()->IsA<ABig_Enemy>();
+}
+
+void AEnemyAIController::ResetMovementProgress()
+{
+    bProgressInitialized = false;
+    ProgressForward = 0.0f;
+    NoProgressTime = 0.0f;
+}
+
+bool AEnemyAIController::MonitorMovement(float DeltaTime, const FVector& Goal, float Timeout)
+{
+    const ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy) return false;
+    const FVector Feet = Enemy->GetNavAgentLocation();
+    const FVector Direction = (Goal - Feet).GetSafeNormal2D();
+    if (!bProgressInitialized)
+    {
+        bProgressInitialized = true;
+        ProgressAnchor = ProgressLastLocation = Feet;
+        ProgressDirection = Direction;
+        return false;
+    }
+    // Count progress toward the intended direction, not just shuffling at a wall.
+    ProgressForward += static_cast<float>(FVector::DotProduct(Feet - ProgressLastLocation, ProgressDirection));
+    ProgressLastLocation = Feet;
+    ProgressDirection = Direction;
+    const float Required = FMath::Max(10.0f, RecoveryProgressDistance);
+    if (ProgressForward >= Required && FVector::DistSquared2D(Feet, ProgressAnchor) >= FMath::Square(Required))
+    {
+        ProgressAnchor = Feet;
+        ProgressForward = 0.0f;
+        NoProgressTime = 0.0f;
+    }
+    else NoProgressTime += DeltaTime;
+    // A deliberate turn gets a normal turn-time allowance but cannot wait forever.
+    const float TurnAllowance = Enemy->IsRunning() ? 0.0f :
+        FMath::Min(3.0f, 180.0f / FMath::Max(1.0f, ChaseTurnDegreesPerSecond));
+    return NoProgressTime >= FMath::Max(0.5f, Timeout) + TurnAllowance;
+}
+
+void AEnemyAIController::RememberBlockedDirection(const FVector& Goal)
+{
+    const ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || !GetWorld()) return;
+    FBlockedRoute Route;
+    Route.Location = Enemy->GetNavAgentLocation();
+    Route.Direction = (Goal - Route.Location).GetSafeNormal2D();
+    if (Route.Direction.IsNearlyZero()) Route.Direction = Enemy->GetActorForwardVector().GetSafeNormal2D();
+    Route.ExpiresAt = GetWorld()->GetTimeSeconds() + FMath::Max(1.0f, RecoveryAvoidDuration);
+    FailedRoutes.Add(Route);
+    if (FailedRoutes.Num() > 12) FailedRoutes.RemoveAt(0);
+}
+
+float AEnemyAIController::FailedDirectionPenalty(const FVector& Start, const FVector& Next) const
+{
+    if (!UsesBigEnemyRecovery()) return 0.0f;
+    const FVector Direction = (Next - Start).GetSafeNormal2D();
+    float Penalty = 0.0f;
+    for (const FBlockedRoute& Route : FailedRoutes)
+    {
+        if (FVector::DistSquared2D(Start, Route.Location) <= FMath::Square(250.0f) &&
+            FMath::Abs(Start.Z - Route.Location.Z) <= 150.0f)
+            Penalty = FMath::Max(Penalty, 8.0f * FMath::Max(0.0f, static_cast<float>(FVector::DotProduct(Direction, Route.Direction))));
+    }
+    return Penalty;
+}
+
+bool AEnemyAIController::HasRecoveryClearance(const FVector& Direction) const
+{
+    const ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || !GetWorld() || Direction.IsNearlyZero()) return false;
+    const UCapsuleComponent* Capsule = Enemy->GetCapsuleComponent();
+    if (!Capsule) return false;
+    // Short capsule sweep: catch props or walls not reflected in the baked navmesh.
+    // Shrink slightly and raise the sweep to avoid normal floor contact.
+    const float Radius = FMath::Max(1.0f, Capsule->GetScaledCapsuleRadius() - 3.0f);
+    const float HalfHeight = FMath::Max(Radius, Capsule->GetScaledCapsuleHalfHeight() - 5.0f);
+    const FVector Start = Capsule->GetComponentLocation() + FVector(0, 0, 6);
+    const FVector End = Start + Direction.GetSafeNormal2D() * FMath::Clamp(Radius * 0.5f, 25.0f, 100.0f);
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(BigEnemyRecovery), false, Enemy);
+    FHitResult Hit;
+    if (!GetWorld()->SweepSingleByProfile(Hit, Start, End, FQuat::Identity,
+        Capsule->GetCollisionProfileName(), FCollisionShape::MakeCapsule(Radius, HalfHeight), Params)) return true;
+    // If already overlapping something, allow a collision-respecting attempt to
+    // move OUT of the overlap, rather than rejecting every potential exit.
+    return Hit.bStartPenetrating && FVector::DotProduct(Direction, Hit.Normal) > 0.25f;
+}
+
+void AEnemyAIController::BeginMovementRecovery(const FVector& BlockedGoal)
+{
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || !UsesBigEnemyRecovery()) return;
+    RememberBlockedDirection(BlockedGoal);
+    Enemy->SetRunning(false);
+    if (UCharacterMovementComponent* Movement = Enemy->GetCharacterMovement()) Movement->StopMovementImmediately();
+    NavigationRefreshRemaining = 0.0f;
+    PatrolPath.Reset();
+    PatrolWaypointIndex = 0;
+    PatrolStuckTime = 0.0f;
+    RecoveryPath.Reset();
+    RecoveryWaypointIndex = 0;
+    RecoveryElapsed = 0.0f;
+    RecoveryWait = FMath::Max(0.1f, RecoveryRetryDelay);
+    // Count recent local failures even after a previous escape route succeeded.
+    int32 LocalFailures = 0;
+    for (const FBlockedRoute& Route : FailedRoutes)
+        if (FVector::DistSquared2D(Route.Location, Enemy->GetNavAgentLocation()) < FMath::Square(600.0f)) ++LocalFailures;
+    RecoveryAttempts = FMath::Clamp(FMath::Max(RecoveryAttempts + 1, LocalFailures), 1, 6);
+    bMovementRecoveryActive = true;
+    ResetMovementProgress();
+    if ((bDrawRecoveryDebug || bDrawPatrolDebug) && GetWorld())
+        DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0,0,120),
+            FString::Printf(TEXT("Blocked: escape attempt %d"), RecoveryAttempts), nullptr, FColor::Red, 1.5f, false);
+}
+
+bool AEnemyAIController::ChooseRecoveryRoute()
+{
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || !GetWorld()) return false;
+    UNavigationSystemV1* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+    if (!Nav) return false;
+    ANavigationData* NavData = Nav->GetNavDataForProps(Enemy->GetNavAgentPropertiesRef());
+    if (!NavData) return false;
+    const FVector Feet = Enemy->GetNavAgentLocation();
+    FNavLocation Start;
+    if (!Nav->ProjectPointToNavigation(Feet, Start, FVector(150,150,250), NavData)) return false;
+    const float Radius = FMath::Max(100.0f, RecoverySearchRadius) * (1.0f + 0.3f * FMath::Min(RecoveryAttempts - 1, 4));
+    const FVector Away = FailedRoutes.Num() > 0 ? -FailedRoutes.Last().Direction : -Enemy->GetActorForwardVector().GetSafeNormal2D();
+    float BestScore = -BIG_NUMBER;
+    TArray<FVector> BestPath;
+    for (int32 Attempt = 0; Attempt < 16; ++Attempt)
+    {
+        FNavLocation Candidate;
+        // Try retreat and side-step directions first, then random reachable points.
+        if (Attempt < 6)
+        {
+            const float Angle = Attempt == 0 ? 0.0f : (Attempt % 2 == 0 ? 1.0f : -1.0f) * ((Attempt + 1) / 2) * 45.0f;
+            const FVector Desired = Feet + Away.RotateAngleAxis(Angle, FVector::UpVector) * Radius * 0.55f;
+            if (!Nav->ProjectPointToNavigation(Desired, Candidate, FVector(150,150,200), NavData)) continue;
+        }
+        else if (!Nav->GetRandomReachablePointInRadius(Start.Location, Radius, Candidate, NavData)) continue;
+        if (FVector::DistSquared2D(Feet, Candidate.Location) < FMath::Square(180.0f)) continue;
+        UNavigationPath* Path = UNavigationSystemV1::FindPathToLocationSynchronously(this, Start.Location, Candidate.Location, NavData);
+        if (!Path || !Path->IsValid() || Path->IsPartial() || Path->PathPoints.Num() < 2) continue;
+        int32 FirstIndex = 1;
+        while (FirstIndex < Path->PathPoints.Num() - 1 &&
+            FVector::DistSquared2D(Feet, Path->PathPoints[FirstIndex]) < FMath::Square(40.0f)) ++FirstIndex;
+        const FVector First = Path->PathPoints[FirstIndex];
+        const FVector Direction = (First - Feet).GetSafeNormal2D();
+        if (!HasRecoveryClearance(Direction)) continue;
+        float PathLength = 0.0f;
+        for (int32 Index = 1; Index < Path->PathPoints.Num(); ++Index)
+            PathLength += static_cast<float>(FVector::Dist(Path->PathPoints[Index-1], Path->PathPoints[Index]));
+        const float Score = 3.0f * static_cast<float>(FVector::DotProduct(Direction, Away))
+            - FailedDirectionPenalty(Feet, First) - PathLength / 700.0f + FMath::FRandRange(0.0f, 0.25f);
+        if (Score > BestScore)
+        {
+            BestScore = Score;
+            BestPath = Path->PathPoints;
+            BestPath.RemoveAt(0, FirstIndex);
+        }
+    }
+    if (BestPath.IsEmpty()) return false;
+    RecoveryPath = MoveTemp(BestPath);
+    RecoveryWaypointIndex = 0;
+    RecoveryElapsed = 0.0f;
+    ResetMovementProgress();
+    return true;
+}
+
+bool AEnemyAIController::UpdateMovementRecovery(float DeltaTime)
+{
+    if (!bMovementRecoveryActive) return false;
+    ABase_Enemy* Enemy = Cast<ABase_Enemy>(GetPawn());
+    if (!Enemy || Enemy->IsDead() || !UsesBigEnemyRecovery())
+    {
+        ClearMovementRecovery();
+        return false;
+    }
+    if (RecoveryWait > 0.0f)
+    {
+        RecoveryWait -= DeltaTime;
+        Enemy->SetRunning(false);
+        return true;
+    }
+    if (!RecoveryPath.IsValidIndex(RecoveryWaypointIndex))
+    {
+        if (!ChooseRecoveryRoute())
+        {
+            Enemy->SetRunning(false);
+            RecoveryAttempts = FMath::Min(RecoveryAttempts + 1, 6);
+            // Fully wedged or no navmesh: keep collision intact, retry with a wider search.
+            RecoveryWait = FMath::Max(0.25f, RecoveryRetryDelay) * FMath::Min(RecoveryAttempts, 3);
+            if ((bDrawRecoveryDebug || bDrawPatrolDebug) && GetWorld())
+                DrawDebugString(GetWorld(), Enemy->GetActorLocation() + FVector(0,0,120),
+                    TEXT("Recovery: no clear exit; retrying"), nullptr, FColor::Red, RecoveryWait, false);
+            return true;
+        }
+    }
+    const FVector Feet = Enemy->GetNavAgentLocation();
+    while (RecoveryPath.IsValidIndex(RecoveryWaypointIndex))
+    {
+        const FVector Point = RecoveryPath[RecoveryWaypointIndex];
+        if (FVector::Dist2D(Feet, Point) > 75.0f || FMath::Abs(Feet.Z - Point.Z) > PatrolVerticalTolerance) break;
+        ++RecoveryWaypointIndex;
+        ResetMovementProgress();
+    }
+    if (!RecoveryPath.IsValidIndex(RecoveryWaypointIndex))
+    {
+        Enemy->SetRunning(false);
+        ClearMovementRecovery();
+        NavigationRefreshRemaining = 0.0f;
+        // Keep the same AI state: chase resumes, investigate continues, patrol repaths.
+        return true;
+    }
+    const FVector Point = RecoveryPath[RecoveryWaypointIndex];
+    RotateTowards(Point, DeltaTime);
+    const FVector Direction = (Point - Feet).GetSafeNormal2D();
+    const float YawError = Direction.IsNearlyZero() ? 0.0f : FMath::Abs(FMath::FindDeltaAngleDegrees(
+        Enemy->GetActorRotation().Yaw, Direction.Rotation().Yaw));
+    Enemy->SetRunning(YawError <= FMath::Clamp(PatrolWalkFacingAngle, 1.0f, 90.0f));
+    RecoveryElapsed += DeltaTime;
+    if (MonitorMovement(DeltaTime, Point, BigEnemyStuckTimeout) || RecoveryElapsed >= FMath::Max(1.0f, RecoveryRouteTimeout))
+    {
+        BeginMovementRecovery(Point);
+        return true;
+    }
+    if ((bDrawRecoveryDebug || bDrawPatrolDebug) && GetWorld())
+    {
+        const FVector Lift(0,0,30);
+        DrawDebugLine(GetWorld(), Feet + Lift, Point + Lift, FColor::Magenta, false, 0.0f, 0, 5.0f);
+        for (int32 Index = RecoveryWaypointIndex; Index + 1 < RecoveryPath.Num(); ++Index)
+            DrawDebugLine(GetWorld(), RecoveryPath[Index]+Lift, RecoveryPath[Index+1]+Lift, FColor::Magenta, false, 0.0f, 0, 3.0f);
+        for (const FBlockedRoute& Route : FailedRoutes)
+            DrawDebugLine(GetWorld(), Route.Location+Lift, Route.Location+Lift+Route.Direction*180.0f, FColor::Red, false, 0.0f, 0, 3.0f);
+    }
+    return true;
+}
+
+void AEnemyAIController::ClearMovementRecovery()
+{
+    bMovementRecoveryActive = false;
+    RecoveryPath.Reset();
+    RecoveryWaypointIndex = 0;
+    RecoveryAttempts = 0;
+    RecoveryWait = 0.0f;
+    RecoveryElapsed = 0.0f;
+    ResetMovementProgress();
 }

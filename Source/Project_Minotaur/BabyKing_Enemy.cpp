@@ -163,6 +163,7 @@ void ABabyKing_Enemy::Tick(float DeltaTime)
     }
 
     CooldownRemaining = FMath::Max(0.0f, CooldownRemaining - DeltaTime);
+    ShedCooldownRemaining = FMath::Max(0.0f, ShedCooldownRemaining - DeltaTime);
     if (bCoreExposed)
     {
         ExposureRemaining -= DeltaTime;
@@ -257,9 +258,22 @@ void ABabyKing_Enemy::BeginBossAttack(ACharacter* Target, bool bFollowUp,
 
     if (CurrentAttack == EBabyKingAttack::Slam)
     {
-        const float PhaseSpeed = CurrentPhase == 3 ? 0.8f : 1.0f;
-        AttackDuration = (SlamWindup + SlamRecovery) * PhaseSpeed;
+        // Old Slam enum is now the jumping body-slam; keeps BP enum numeric values compatible.
+        AttackDuration = JumpSlamWindup + JumpSlamFlightTime + SlamRecovery;
+        JumpLandingPoint = FindFloorPoint(Target->GetActorLocation());
+        bJumpLaunched = false;
         if (bShowSlamWarning && IsValid(WarningDisc)) WarningDisc->SetVisibility(true);
+    }
+    else if (CurrentAttack == EBabyKingAttack::ForwardSlam)
+    {
+        AttackDuration = SlamWindup + SlamRecovery;
+        ForwardSlamDirection = (Target->GetActorLocation() - GetActorLocation()).GetSafeNormal2D();
+        if (ForwardSlamDirection.IsNearlyZero()) ForwardSlamDirection = GetActorForwardVector().GetSafeNormal2D();
+    }
+    else if (CurrentAttack == EBabyKingAttack::Shed)
+    {
+        AttackDuration = 1.7f;
+        ShedCooldownRemaining = FMath::Max(1.0f, ShedCooldown);
     }
     else if (CurrentAttack == EBabyKingAttack::Swipe)
     {
@@ -294,11 +308,38 @@ void ABabyKing_Enemy::UpdateBossAttack(float DeltaTime)
 
     if (CurrentAttack == EBabyKingAttack::Slam)
     {
-        const float ImpactTime = SlamWindup * (CurrentPhase == 3 ? 0.8f : 1.0f);
-        if (!bHitApplied && PreviousElapsed < ImpactTime && AttackElapsed >= ImpactTime)
+        // Windup -> physically launch at a locked-in landing location -> impact on landing.
+        if (!bJumpLaunched && AttackElapsed >= JumpSlamWindup)
+        {
+            bJumpLaunched = true;
+            const FVector Offset = JumpLandingPoint - GetActorLocation();
+            FVector Flat = Offset.GetClampedToMaxSize2D(FMath::Max(200.0f, JumpSlamMaxDistance));
+            Flat.Z = 0.0f;
+            LaunchCharacter(Flat / FMath::Max(0.25f, JumpSlamFlightTime) +
+                FVector(0, 0, JumpSlamUpVelocity), true, true);
+        }
+        if (bJumpLaunched && !bHitApplied && AttackElapsed >= JumpSlamWindup + 0.20f &&
+            (GetCharacterMovement()->IsMovingOnGround() ||
+             AttackElapsed >= JumpSlamWindup + JumpSlamFlightTime))
         {
             bHitApplied = true;
-            SlamImpact();
+            JumpSlamImpact();
+        }
+    }
+    else if (CurrentAttack == EBabyKingAttack::ForwardSlam)
+    {
+        if (!bHitApplied && AttackElapsed >= SlamWindup)
+        {
+            bHitApplied = true;
+            ForwardSlamImpact();
+        }
+    }
+    else if (CurrentAttack == EBabyKingAttack::Shed)
+    {
+        if (!bHitApplied && Alpha >= 0.52f)
+        {
+            bHitApplied = true;
+            ShedGlobs();
         }
     }
     else if (CurrentAttack == EBabyKingAttack::Swipe)
@@ -306,7 +347,16 @@ void ABabyKing_Enemy::UpdateBossAttack(float DeltaTime)
         if (!bHitApplied && Alpha >= 0.52f)
         {
             bHitApplied = true;
-            DamageNearby(ExtendedSwipeRange, SwipeDamage, true);
+            // Wide HORIZONTAL arc: increased reach and wide sweep across the player's lane.
+            if (IsValid(BossTarget))
+            {
+                const FVector Offset = BossTarget->GetActorLocation() - GetActorLocation();
+                const float Forward = FVector::DotProduct(Offset, GetActorForwardVector());
+                const float Side = FVector::DotProduct(Offset, GetActorRightVector());
+                if (Forward > 0.0f && Forward <= ExtendedSwipeRange &&
+                    FMath::Abs(Side) <= SwipeHalfWidth && FMath::Abs(Offset.Z) <= 230.0f)
+                    DamageNearby(ExtendedSwipeRange + 10.0f, SwipeDamage, true);
+            }
         }
     }
     else if (CurrentAttack == EBabyKingAttack::GlobThrow)
@@ -358,22 +408,71 @@ void ABabyKing_Enemy::UpdateBossAttack(float DeltaTime)
 
 void ABabyKing_Enemy::SlamImpact()
 {
-    if (IsValid(WarningDisc)) WarningDisc->SetVisibility(false);
-    bSlamWaveActive = true;
-    SlamWaveElapsed = 0.0f;
-    ShockwaveRadiusNow = 0.0f;
-    bShockwaveDamagedTarget = false;
-    SlamWaveForward = GetActorForwardVector().GetSafeNormal2D();
-    SlamOrigin = GetActorLocation() + SlamWaveForward * FMath::Max(100.0f, SlamRadius * 0.55f);
-    SlamOrigin.Z = GetActorLocation().Z - GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 12.0f;
-    // Wave travels outward from both hands toward the target, rather than applying instant AoE damage.
-    OnSlamImpact();
+    // Kept for existing Blueprint call sites; Slam now means JumpSlam.
+    JumpSlamImpact();
+}
 
+FVector ABabyKing_Enemy::FindFloorPoint(const FVector& HorizontalPoint) const
+{
+    if (!GetWorld()) return HorizontalPoint;
+    FHitResult Hit;
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(BabyKingFindFloor), false, this);
+    Params.AddIgnoredActor(this);
+    const FVector Start = HorizontalPoint + FVector(0, 0, 1000);
+    const FVector End = HorizontalPoint - FVector(0, 0, 3000);
+    if (GetWorld()->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Params))
+        return Hit.ImpactPoint;
+    return HorizontalPoint;
+}
+
+void ABabyKing_Enemy::JumpSlamImpact()
+{
+    if (IsValid(WarningDisc)) WarningDisc->SetVisibility(false);
+    if (IsValid(BossTarget))
+    {
+        const FVector Delta = BossTarget->GetActorLocation() - GetActorLocation();
+        if (Delta.Size2D() <= JumpSlamRadius && FMath::Abs(Delta.Z) < 260.0f)
+            DamageNearby(JumpSlamRadius, SlamDamage);
+    }
+    OnSlamImpact();
+    if (bDrawHitDebug)
+        DrawDebugSphere(GetWorld(), GetActorLocation(), JumpSlamRadius, 24, FColor::Orange,
+            false, 1.2f);
+}
+
+void ABabyKing_Enemy::ForwardSlamImpact()
+{
+    const FVector Start = GetActorLocation() + ForwardSlamDirection * 100.0f;
+    // Damage in a FORWARD rectangle, not a radial wave.
+    if (IsValid(BossTarget))
+    {
+        const FVector Offset = BossTarget->GetActorLocation() - Start;
+        const float Along = FVector::DotProduct(Offset, ForwardSlamDirection);
+        const FVector Right = FVector::CrossProduct(FVector::UpVector, ForwardSlamDirection);
+        const float Across = FVector::DotProduct(Offset, Right);
+        if (Along >= 0.0f && Along <= ForwardSlamLength &&
+            FMath::Abs(Across) <= ForwardSlamHalfWidth && FMath::Abs(Offset.Z) <= 250.0f)
+            DamageNearby(ForwardSlamLength + 200.0f, ForwardSlamDamage);
+    }
+    OnForwardSlam();
     if (bDrawHitDebug)
     {
-        DrawDebugSphere(GetWorld(), GetActorLocation() - FVector(0,0,145),
-            SlamRadius, 24, FColor::Red, false, 1.0f, 0, 2.0f);
+        DrawDebugBox(GetWorld(), Start + ForwardSlamDirection * (ForwardSlamLength * 0.5f),
+            FVector(ForwardSlamLength * 0.5f, ForwardSlamHalfWidth, 60.0f),
+            ForwardSlamDirection.Rotation().Quaternion(), FColor::Red, false, 1.0f);
     }
+}
+
+void ABabyKing_Enemy::ShedGlobs()
+{
+    const int32 Count = FMath::Clamp(ShedGlobCount, 1, 12);
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const float Theta = 2.0f * PI * (static_cast<float>(I) / Count);
+        FVector Direction(FMath::Cos(Theta), FMath::Sin(Theta), 0.0f);
+        ReleaseGlob(Direction);
+    }
+    OnShed();
 }
 
 bool ABabyKing_Enemy::ChooseComboFollowUp(EBabyKingAttack& OutAttack) const
@@ -390,44 +489,24 @@ bool ABabyKing_Enemy::ChooseComboFollowUp(EBabyKingAttack& OutAttack) const
     if (Distance > ComboMaxTargetDistance || FMath::Abs(Offset.Z) > 250.0f)
         return false;
 
-    // Finishing Spin exposes the core; don't immediately erase that punish window.
-    if (CurrentAttack == EBabyKingAttack::Spin) return false;
+    if (CurrentAttack == EBabyKingAttack::Spin || CurrentAttack == EBabyKingAttack::Shed)
+        return false;
 
-    // No frame-perfect dodging counters: uses only distance at end of recovery.
-    if (CurrentAttack == EBabyKingAttack::Swipe)
-    {
-        // Close players can be pressured by the opposite hand.
-        if (Distance <= ExtendedSwipeRange * 0.85f)
-            OutAttack = EBabyKingAttack::Swipe;
-        // Players who back away can be pressured with a telegraphed ranged wave.
-        else if (Distance <= ShockwaveMaxRange * 0.9f)
-            OutAttack = EBabyKingAttack::Slam;
-        else return false;
-    }
-    else if (CurrentAttack == EBabyKingAttack::Slam)
-    {
-        if (Distance <= ExtendedSwipeRange * 0.8f)
-            OutAttack = EBabyKingAttack::Swipe;
-        else if (Distance >= 480.0f)
-            OutAttack = EBabyKingAttack::Charge;
-        else return false;
-    }
-    else if (CurrentAttack == EBabyKingAttack::Charge)
-    {
-        if (Distance <= ExtendedSwipeRange)
-            OutAttack = EBabyKingAttack::Swipe;
-        else if (Distance <= ShockwaveMaxRange * 0.9f)
-            OutAttack = EBabyKingAttack::Slam;
-        else return false;
-    }
-    else if (CurrentAttack == EBabyKingAttack::GlobThrow)
-    {
-        if (Distance <= ExtendedSwipeRange * 0.85f)
-            OutAttack = EBabyKingAttack::Swipe;
-        else if (Distance <= ShockwaveMaxRange * 0.9f)
-            OutAttack = EBabyKingAttack::Slam;
-        else return false;
-    }
+    // Signature combo: left horizontal slash -> right horizontal slash -> forward lane slam.
+    if (CurrentAttack == EBabyKingAttack::Swipe && ComboAttackNumber == 1 &&
+        Distance <= ExtendedSwipeRange + 100.0f)
+        OutAttack = EBabyKingAttack::Swipe;
+    else if (CurrentAttack == EBabyKingAttack::Swipe && ComboAttackNumber == 2 &&
+             Distance <= ForwardSlamLength)
+        OutAttack = EBabyKingAttack::ForwardSlam;
+    else if (CurrentAttack == EBabyKingAttack::ForwardSlam && Distance < 450.0f)
+        OutAttack = EBabyKingAttack::Swipe;
+    else if (CurrentAttack == EBabyKingAttack::GlobThrow && Distance <= JumpSlamMaxDistance)
+        OutAttack = EBabyKingAttack::Slam;
+    else if (CurrentAttack == EBabyKingAttack::Charge && Distance <= ExtendedSwipeRange)
+        OutAttack = EBabyKingAttack::Swipe;
+    else if (CurrentAttack == EBabyKingAttack::Slam && Distance <= ExtendedSwipeRange)
+        OutAttack = EBabyKingAttack::Swipe;
     else return false;
 
     return FMath::FRand() < (CurrentPhase == 2 ?
@@ -532,7 +611,8 @@ void ABabyKing_Enemy::ReleaseGlob(const FVector& Direction)
 
     const FVector Flat = Direction.IsNearlyZero() ? GetActorForwardVector().GetSafeNormal2D()
         : Direction.GetSafeNormal2D();
-    const FVector Origin = GetActorLocation() + Flat * 150.0f + FVector(0, 0, 20.0f);
+    FVector Origin = FindFloorPoint(GetActorLocation() + Flat * (CurrentAttack == EBabyKingAttack::Shed ? ShedRadius : 150.0f));
+    Origin.Z += 33.0f; // sphere collision radius: touching floor, never hovering torso-high
     FActorSpawnParameters Params;
     Params.Owner = this;
     Params.Instigator = this;
@@ -572,14 +652,12 @@ void ABabyKing_Enemy::UpdateSlamWarning(float DeltaTime)
     if (!IsValid(WarningDisc)) return;
     if (bBossAttacking && CurrentAttack == EBabyKingAttack::Slam && !bHitApplied && bShowSlamWarning)
     {
-        const float Windup = FMath::Max(0.1f, SlamWindup * (CurrentPhase == 3 ? 0.8f : 1.0f));
+        const float Windup = FMath::Max(0.1f, JumpSlamWindup);
         const float Progress = Smooth01(AttackElapsed / Windup);
         // Mark the directional wave's starting point. Cylinder has ~100uu diameter.
-        const FVector Point = GetActorLocation() + GetActorForwardVector() * SlamRadius * 0.55f;
-        const FVector Foot = FVector(Point.X, Point.Y,
-            GetActorLocation().Z - GetCapsuleComponent()->GetScaledCapsuleHalfHeight() + 12.0f);
+        const FVector Foot = JumpLandingPoint + FVector(0.0f, 0.0f, 6.0f);
         WarningDisc->SetWorldLocation(Foot);
-        const float Scale = (SlamRadius / 100.0f) * (0.3f + 0.7f * Progress);
+        const float Scale = (JumpSlamRadius * 2.0f / 100.0f) * (0.3f + 0.7f * Progress);
         WarningDisc->SetRelativeScale3D(FVector(Scale, Scale, 0.014f));
         WarningDisc->SetVisibility(true);
     }
@@ -633,30 +711,30 @@ void ABabyKing_Enemy::UpdateShockwave(float DeltaTime)
 
 EBabyKingAttack ABabyKing_Enemy::PickTacticalAttack(const ACharacter* Target) const
 {
-    if (!IsValid(Target)) return EBabyKingAttack::Slam;
+    if (!IsValid(Target)) return EBabyKingAttack::Swipe;
     const float D = FVector::Dist2D(GetActorLocation(), Target->GetActorLocation());
-    // These are contextual preferences, not perfect counters or frame-perfect reactions.
-    float Scores[5] = {0, 0, 0, 0, 0};
-    Scores[0] = D > 300.0f && D < ShockwaveMaxRange ? 2.8f : 0.5f; // ranged slam
-    Scores[1] = D < ExtendedSwipeRange ? 3.6f : 0.0f;             // close swipe
-    Scores[2] = D > 380.0f ? 2.9f : 0.8f;                        // glob pressure
-    Scores[3] = CurrentPhase >= 2 && D > 200.0f && D < 800.0f ? 2.2f : 0.0f;
-    Scores[4] = CurrentPhase >= 2 && D > 450.0f ? 3.4f : 0.0f;  // gap close
-
-    if (ActiveGlobs.Num() >= MaxActiveGlobs)
+    float Scores[7] = {0, 0, 0, 0, 0, 0, 0};
+    // Far = blobs, shed and occasional jump; medium = rectangular slam; near = swipes.
+    Scores[0] = D > 340.0f && D < JumpSlamMaxDistance ? 1.5f : 0.0f; // jump slam
+    Scores[1] = D < ExtendedSwipeRange ? 4.5f : 0.0f;               // horizontal slash
+    Scores[2] = D > 620.0f ? 5.5f : 0.0f;                          // ranged glob throw
+    Scores[3] = CurrentPhase >= 2 && D > 250.0f && D < 850.0f ? 1.4f : 0.0f;
+    Scores[4] = CurrentPhase >= 2 && D > 850.0f ? 1.8f : 0.0f;
+    Scores[5] = D > 240.0f && D < ForwardSlamLength ? 3.6f : 0.0f;
+    Scores[6] = CurrentPhase >= 2 && D > 500.0f && ShedCooldownRemaining <= 0.0f
+        ? 3.3f : 0.0f;
+    if (ActiveGlobs.Num() >= FMath::Max(1, MaxActiveGlobs))
     {
         Scores[2] = 0.0f;
         Scores[3] = 0.0f;
+        Scores[6] = 0.0f;
     }
-    if (ConsecutiveAttackCount >= 1) Scores[static_cast<int32>(PreviousAttack)] *= 0.15f;
-    else Scores[static_cast<int32>(PreviousAttack)] *= 0.45f;
-    // Small controlled uncertainty prevents repetitive and robotic perfect decisions.
+    const int32 Prev = static_cast<int32>(PreviousAttack);
+    if (Prev >= 0 && Prev < 7) Scores[Prev] *= ConsecutiveAttackCount >= 1 ? 0.15f : 0.45f;
     for (float& Score : Scores)
-    {
         if (Score > 0.0f) Score *= FMath::FRandRange(1.0f - AttackRandomness, 1.0f + AttackRandomness);
-    }
     int32 Best = 0;
-    for (int32 I = 1; I < 5; ++I) if (Scores[I] > Scores[Best]) Best = I;
+    for (int32 I = 1; I < 7; ++I) if (Scores[I] > Scores[Best]) Best = I;
     return static_cast<EBabyKingAttack>(Best);
 }
 
@@ -708,6 +786,21 @@ void ABabyKing_Enemy::AnimateLimbs(float DeltaTime)
             LElbow = (LShoulder + LHand) * 0.5f + FVector(-35, -15, 65);
             RElbow = (RShoulder + RHand) * 0.5f + FVector(-35, 15, 65);
         }
+        else if (CurrentAttack == EBabyKingAttack::ForwardSlam)
+        {
+            const float Raise = Smooth01(Alpha / 0.45f);
+            const float Down = Smooth01((Alpha - 0.45f) / 0.18f);
+            LHand = FMath::Lerp(LHand, FVector(120,-90,150), Raise);
+            RHand = FMath::Lerp(RHand, FVector(120,90,150), Raise);
+            LHand = FMath::Lerp(LHand, FVector(300,-65,-130), Down);
+            RHand = FMath::Lerp(RHand, FVector(300,65,-130), Down);
+        }
+        else if (CurrentAttack == EBabyKingAttack::Shed)
+        {
+            const float Puff = FMath::Sin(Alpha * PI);
+            LHand = FVector(100, -190 - Puff * 60, 60);
+            RHand = FVector(100, 190 + Puff * 60, 60);
+        }
         else if (CurrentAttack == EBabyKingAttack::Swipe)
         {
             const float Wind = Smooth01(Alpha / 0.38f);
@@ -715,7 +808,7 @@ void ABabyKing_Enemy::AnimateLimbs(float DeltaTime)
             const float Recover = Smooth01((Alpha - 0.60f) / 0.40f);
             // Left arm extends and sweeps horizontally across the front.
             const FVector Cocked(80, -165, 85);
-            const FVector Extended(ExtendedSwipeRange * 0.72f, 125, 48);
+            const FVector Extended(ExtendedSwipeRange * 0.84f, 170, 48);
             if (bSwipeRightArm)
             {
                 const FVector RightCocked(Cocked.X, -Cocked.Y, Cocked.Z);

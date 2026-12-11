@@ -112,7 +112,7 @@ protected:
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Enemy|Health")
     float MaxHealth = 100.0f;
 
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Enemy|Health")
+    UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Enemy|Health")
     float CurrentHealth = 100.0f;
 
     UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Enemy|AI")

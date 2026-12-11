@@ -39,7 +39,7 @@ void ABabyKing_Glob::Launch(const FVector& Direction, float InitialSpeed)
     FVector Flat = Direction;
     Flat.Z = 0.0f;
     Velocity = Flat.GetSafeNormal() * FMath::Max(0.0f, InitialSpeed);
-    Velocity.Z = 190.0f;
+    Velocity.Z = 0.0f; // Crawling blobs, not airborne projectiles.
     Age = 0.0f;
 }
 
@@ -52,7 +52,7 @@ void ABabyKing_Glob::Tick(float DeltaTime)
     if (!IsValid(Player)) return;
 
     const FVector ToPlayer = Player->GetActorLocation() - GetActorLocation();
-    const bool bAirborne = Age < LaunchTime;
+    const bool bAirborne = false; // All globs stay on the floor, including thrown globs.
 
     if (ToPlayer.Size2D() <= DamageDistance && FMath::Abs(ToPlayer.Z) < 170.0f)
     {
@@ -63,25 +63,30 @@ void ABabyKing_Glob::Tick(float DeltaTime)
     }
 
     FVector Movement = FVector::ZeroVector;
-    if (bAirborne)
-    {
-        Movement = Velocity;
-        Velocity.Z -= 600.0f * DeltaTime;
-    }
-    else
     {
         FVector Direction = ToPlayer.GetSafeNormal2D();
-        Movement = Direction * ChaseSpeed;
-        // Small side-to-side crawl, not perfectly straight locomotion.
+        // Initial burst is a ground-level throw; after that, chase on the floor.
+        Movement = Age < LaunchTime ? Velocity : Direction * ChaseSpeed;
         const FVector Side = FVector::CrossProduct(Direction, FVector::UpVector);
-        Movement += Side * FMath::Sin(Age * 9.0f) * 38.0f;
+        Movement += Side * FMath::Sin(Age * 9.0f) * 25.0f;
     }
 
     // Direct-motion prototype: walls are not path-found around yet.
     AddActorWorldOffset(Movement * DeltaTime, true);
+    // Snap the collision sphere center to the floor, respecting its 32uu radius.
+    FHitResult GroundHit;
+    FCollisionQueryParams GroundQuery(SCENE_QUERY_STAT(BabyKingGlobGround), false, this);
+    GroundQuery.AddIgnoredActor(this);
+    const FVector FloorProbe = GetActorLocation();
+    if (GetWorld()->LineTraceSingleByChannel(GroundHit, FloorProbe + FVector(0,0,180),
+        FloorProbe - FVector(0,0,480), ECC_WorldStatic, GroundQuery))
+    {
+        const FVector P = GetActorLocation();
+        SetActorLocation(FVector(P.X, P.Y, GroundHit.ImpactPoint.Z + 32.0f), false);
+    }
 
     const float Wobble = 1.0f + 0.16f * FMath::Sin(Age * (bAirborne ? 18.0f : 11.0f));
-    const float Bounce = bAirborne ? 0.0f : FMath::Abs(FMath::Sin(Age * 11.0f)) * 11.0f;
+    const float Bounce = 0.0f;
     Visual->SetRelativeLocation(FVector(0.0f, 0.0f, Bounce));
     Visual->SetRelativeScale3D(FVector(0.60f * Wobble,
         0.48f / FMath::Max(0.5f, Wobble), 0.42f / Wobble));
